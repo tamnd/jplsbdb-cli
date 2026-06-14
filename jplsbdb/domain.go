@@ -3,6 +3,7 @@ package jplsbdb
 import (
 	"context"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
@@ -19,9 +20,6 @@ import (
 // jplsbdb:// URIs by routing to the operations Register installs. The same
 // Domain also builds the standalone jplsbdb binary (see cli.NewApp), so the
 // binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the jplsbdb driver. It carries no state; the per-run client is
@@ -36,36 +34,38 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "jplsbdb",
-			Short:  "A command line for jplsbdb.",
-			Long: `A command line for jplsbdb.
+			Short:  "A command line for the JPL Small-Body Database API.",
+			Long: `A command line for the JPL Small-Body Database API.
 
-jplsbdb reads public jplsbdb data over plain HTTPS, shapes it into
+jplsbdb reads public NASA/JPL small-body data over plain HTTPS, shapes it into
 clean records, and prints output that pipes into the rest of your tools. No API
 key, nothing to run alongside it.`,
-			Site: Host,
+			Site: "https://ssd.jpl.nasa.gov/tools/sbdb_lookup.html",
 			Repo: "https://github.com/tamnd/jplsbdb-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `jplsbdb page` and
-	// `ant get jplsbdb://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// sbdb: look up one small body by designation or name.
+	kit.Handle(app, kit.OpMeta{Name: "sbdb", Group: "read", Single: true,
+		Summary:  "Fetch a small body by designation or name (e.g. '1 Ceres', '433')",
+		URIType:  "body",
+		Resolver: true,
+		Args:     []kit.Arg{{Name: "query", Help: "body designation or name e.g. '1 Ceres' or '433'"}}}, sbdb)
 
-	// List op: members of a page, the home of `jplsbdb links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// jplsbdb://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// cad: list close approaches in a date/distance window.
+	kit.Handle(app, kit.OpMeta{Name: "cad", Group: "read", List: true,
+		Summary: "List close approaches of small bodies to Earth",
+		URIType: "date"}, cad)
+
+	// fireball: list fireball/bolide events.
+	kit.Handle(app, kit.OpMeta{Name: "fireball", Group: "read", List: true,
+		Summary: "List fireball and bolide events detected worldwide",
+		URIType: "date"}, fireball)
 }
 
 // newClient builds the client from the host-resolved config, so a host and the
@@ -88,40 +88,68 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type sbdbInput struct {
+	Query  string  `kit:"arg" help:"body designation or name e.g. '1 Ceres' or '433'"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
+type cadInput struct {
+	DateMin string  `kit:"flag" help:"start date YYYY-MM-DD"`
+	DateMax string  `kit:"flag" help:"end date YYYY-MM-DD"`
+	DistMax string  `kit:"flag" help:"max distance in AU e.g. 0.05" default:"0.05"`
+	Limit   int     `kit:"flag,inherit" help:"max results" default:"10"`
+	Client  *Client `kit:"inject"`
+}
+
+type fireballInput struct {
+	DateMin string  `kit:"flag" help:"start date YYYY-MM-DD"`
+	Limit   int     `kit:"flag,inherit" help:"max results" default:"10"`
+	Client  *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func sbdb(ctx context.Context, in sbdbInput, emit func(*SmallBody) error) error {
+	sb, err := in.Client.GetSmallBody(ctx, in.Query)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
+	return emit(sb)
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func cad(ctx context.Context, in cadInput, emit func(*CloseApproach) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	distMax := in.DistMax
+	if distMax == "" {
+		distMax = "0.05"
+	}
+	results, err := in.Client.GetCloseApproaches(ctx, in.DateMin, in.DateMax, distMax, limit)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, ca := range results {
+		if err := emit(ca); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fireball(ctx context.Context, in fireballInput, emit func(*Fireball) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	results, err := in.Client.GetFireballs(ctx, in.DateMin, limit)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, fb := range results {
+		if err := emit(fb); err != nil {
 			return err
 		}
 	}
@@ -130,44 +158,53 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 
 // --- Resolver: the URI-native string functions, pure and network-free ---
 
-// Classify turns any accepted input — a bare path or a full jplsbdb.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// numericOrNameRE matches purely numeric designations or "N Name" style.
+var numericOrNameRE = regexp.MustCompile(`^\d+(\s+\S+.*)?$`)
+
+// Classify turns any accepted input into the canonical (type, id).
+// Purely numeric or "N Name" style inputs map to "body"; date-like inputs map to "date".
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized jplsbdb reference: %q", input)
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("empty jplsbdb reference")
 	}
-	return "page", id, nil
+	// Check for URL
+	if u, parseErr := url.Parse(input); parseErr == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		// treat as body lookup by path or query
+		if q := u.Query().Get("sstr"); q != "" {
+			return "body", q, nil
+		}
+		return "body", strings.Trim(u.Path, "/"), nil
+	}
+	// Date-like: YYYY-MM-DD
+	dateRE := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
+	if dateRE.MatchString(input) {
+		return "date", input, nil
+	}
+	// Numeric or name designation
+	if numericOrNameRE.MatchString(input) {
+		return "body", input, nil
+	}
+	// Default: treat as body
+	return "body", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "body":
+		return "https://ssd.jpl.nasa.gov/tools/sbdb_lookup.html#/?sstr=" + url.QueryEscape(id), nil
+	case "date":
+		return BaseURL + "/fireball.api", nil
+	default:
 		return "", errs.Usage("jplsbdb has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
 // mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// exit code.
 func mapErr(err error) error {
 	return err
 }

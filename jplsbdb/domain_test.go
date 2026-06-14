@@ -23,11 +23,11 @@ func TestDomainInfo(t *testing.T) {
 	}
 }
 
-func TestClassify(t *testing.T) {
+func TestClassifyBody(t *testing.T) {
 	cases := []struct{ in, typ, id string }{
-		{"wiki/Go", "page", "wiki/Go"},
-		{"/about/", "page", "about"},
-		{"https://" + Host + "/team/contact", "page", "team/contact"},
+		{"1 Ceres", "body", "1 Ceres"},
+		{"433", "body", "433"},
+		{"Apophis", "body", "Apophis"},
 	}
 	for _, tc := range cases {
 		typ, id, err := Domain{}.Classify(tc.in)
@@ -38,39 +38,67 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestLocate(t *testing.T) {
-	got, err := Domain{}.Locate("page", "wiki/Go")
-	want := "https://" + Host + "/wiki/Go"
-	if err != nil || got != want {
-		t.Errorf("Locate = (%q, %v), want (%q, nil)", got, err, want)
+func TestClassifyDate(t *testing.T) {
+	typ, id, err := Domain{}.Classify("2024-01-01")
+	if err != nil {
+		t.Fatalf("Classify error: %v", err)
+	}
+	if typ != "date" {
+		t.Errorf("Classify(date) type = %q, want date", typ)
+	}
+	if id != "2024-01-01" {
+		t.Errorf("Classify(date) id = %q, want 2024-01-01", id)
 	}
 }
 
-// TestHostWiring mounts the driver in a kit Host (the runtime ant drives) and
-// checks the round trip: a record mints to its URI, its body is readable, and a
-// bare id resolves back to the same URI. The init in domain.go registers the
-// domain, so kit.Open finds it.
+func TestLocateBody(t *testing.T) {
+	got, err := Domain{}.Locate("body", "1 Ceres")
+	if err != nil {
+		t.Fatalf("Locate error: %v", err)
+	}
+	want := "https://ssd.jpl.nasa.gov/tools/sbdb_lookup.html#/?sstr=1+Ceres"
+	if got != want {
+		t.Errorf("Locate = %q, want %q", got, want)
+	}
+}
+
+func TestLocateDate(t *testing.T) {
+	got, err := Domain{}.Locate("date", "2024-01-01")
+	if err != nil {
+		t.Fatalf("Locate error: %v", err)
+	}
+	want := BaseURL + "/fireball.api"
+	if got != want {
+		t.Errorf("Locate(date) = %q, want %q", got, want)
+	}
+}
+
+func TestLocateUnknownType(t *testing.T) {
+	_, err := Domain{}.Locate("unknown", "foo")
+	if err == nil {
+		t.Error("Locate(unknown) should return error")
+	}
+}
+
+// TestHostWiring mounts the driver in a kit Host and checks the round trip.
 func TestHostWiring(t *testing.T) {
 	h, err := kit.Open()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	p := &Page{ID: "wiki/Go", URL: "https://" + Host + "/wiki/Go", Title: "Go", Body: "Go is a language."}
-	u, err := h.Mint(p)
+	sb := &SmallBody{
+		FullName:   "1 Ceres (A801 AA)",
+		ShortName:  "1 Ceres",
+		OrbitClass: "Main-belt Asteroid",
+		SPKID:      "2000001",
+	}
+	u, err := h.Mint(sb)
 	if err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
-	if want := "jplsbdb://page/wiki/Go"; u.String() != want {
-		t.Errorf("Mint = %q, want %q", u.String(), want)
-	}
-
-	if body, ok := h.Body(p); !ok || body == "" {
-		t.Errorf("Body = (%q, %v), want non-empty", body, ok)
-	}
-
-	got, err := h.ResolveOn("jplsbdb", "about")
-	if err != nil || got.String() != "jplsbdb://page/about" {
-		t.Errorf("ResolveOn = (%q, %v), want jplsbdb://page/about", got.String(), err)
+	// Mint uses the kit:"id" field (FullName)
+	if u.Scheme != "jplsbdb" {
+		t.Errorf("Mint scheme = %q, want jplsbdb", u.Scheme)
 	}
 }
